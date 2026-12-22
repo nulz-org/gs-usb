@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import threading
+from dataclasses import dataclass
 
 import pytest
 
@@ -22,18 +23,21 @@ from nulz_gsusb import (
     GsUsbFrame,
     GsUsbTimeoutError,
     NativeGsUsbBus,
+    UsbDeviceLike,
     candidate_gs_usb_devices,
     compute_gs_usb_bittiming,
+    ctrl_transfer_bounded,
+    probe_candlelight_isotp,
 )
-from nulz_gsusb.usb_utils import is_usb_timeout_exc
+from nulz_gsusb.usb_utils import UsbCtrlTransferLike, is_usb_timeout_exc
 
 
-class _FakeUsbTimeout(Exception):
+class _FakeUsbTimeoutError(Exception):
     errno = 60
     backend_error_code = -7
 
 
-class _FakeUsbDisconnect(Exception):
+class _FakeUsbDisconnectError(Exception):
     errno = 19
     backend_error_code = -4
 
@@ -79,29 +83,35 @@ class _FakeUsbDev:
 
     def ctrl_transfer(
         self,
-        bm_request_type: int,
-        b_request: int,
-        w_value: int = 0,
-        w_index: int = 0,
-        data_or_wlength: object = None,
+        bmRequestType: int,  # noqa: N803
+        bRequest: int,  # noqa: N803
+        wValue: int = 0,  # noqa: N803
+        wIndex: int = 0,  # noqa: N803
+        data_or_wLength: object = None,  # noqa: N803
         timeout: int | None = None,
     ) -> bytes:
         del timeout
-        if self.hang_breq is not None and b_request == self.hang_breq:
+        if self.hang_breq is not None and bRequest == self.hang_breq:
             self._unblock.wait(5.0)
-        self.ctrl_calls.append((bm_request_type, b_request, w_value, w_index, data_or_wlength))
-        if b_request == GS_USB_BREQ_BT_CONST:
+        self.ctrl_calls.append((bmRequestType, bRequest, wValue, wIndex, data_or_wLength))
+        if bRequest == GS_USB_BREQ_BT_CONST:
             return struct.pack("<10I", self.features, 48_000_000, 1, 16, 1, 8, 4, 1, 1024, 1)
         return b""
 
-    def read(self, endpoint: int, size: int, timeout: int | None = None) -> bytes:
+    def read(
+        self,
+        endpoint: int,
+        size_or_buffer: int,
+        timeout: int | None = None,
+    ) -> bytes:
         del endpoint, timeout
-        self.read_sizes.append(size)
+        self.read_sizes.append(size_or_buffer)
         if not self.reads:
-            raise _FakeUsbTimeout("Operation timed out")
+            raise _FakeUsbTimeoutError("Operation timed out")
         item = self.reads.pop(0)
         if isinstance(item, Exception):
             raise item
+        assert isinstance(item, bytes)
         return item
 
     def write(self, endpoint: int, data: bytes, timeout: int | None = None) -> int:
@@ -110,8 +120,61 @@ class _FakeUsbDev:
         return len(data)
 
 
+@dataclass
+class _FakePythonCanMessage:
+    arbitration_id: int
+    data: bytearray | list[int]
+    is_extended_id: bool = False
+    is_remote_frame: bool = False
+    is_error_frame: bool = False
+
+
 def _pack_frame_ts(echo_id: int, arb_id: int, payload: bytes, ts_us: int = 1000) -> bytes:
-    return struct.pack("<IIBBBB8sI", echo_id, arb_id, len(payload), 0, 0, 0, payload.ljust(8, b"\x00"), ts_us)
+    return struct.pack(
+        "<IIBBBB8sI",
+        echo_id,
+        arb_id,
+        len(payload),
+        0,
+        0,
+        0,
+        payload.ljust(8, b"\x00"),
+        ts_us,
+    )
+
+
+def test_usb_device_like_protocol_conformance() -> None:
+    dev: UsbDeviceLike = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP)
+    assert isinstance(dev, UsbDeviceLike)
+
+    class _Ep0OnlyDev:
+        def ctrl_transfer(
+            self,
+            bmRequestType: int,  # noqa: N803
+            bRequest: int,  # noqa: N803
+            wValue: int = 0,  # noqa: N803
+            wIndex: int = 0,  # noqa: N803
+            data_or_wLength: object = None,  # noqa: N803
+            timeout: int | None = None,
+        ) -> bytes:
+            del bmRequestType, bRequest, wValue, wIndex, data_or_wLength, timeout
+            return b"ok"
+
+    ep0_dev: UsbCtrlTransferLike = _Ep0OnlyDev()
+    assert isinstance(ep0_dev, UsbCtrlTransferLike)
+    assert ctrl_transfer_bounded(ep0_dev, 0xC1, 0x04, 0, 0, 4, hard_timeout_s=0.5) == b"ok"
+    assert probe_candlelight_isotp(ep0_dev, hard_timeout_s=0.5) is None
+
+    class _NoneWriteDev(_Ep0OnlyDev):
+        def write(self, endpoint: int, data: bytes, timeout: int | None = None) -> None:
+            del endpoint, data, timeout
+
+        def read(self, endpoint: int, size_or_buffer: int, timeout: int | None = None) -> bytes:
+            del endpoint, size_or_buffer, timeout
+            return b""
+
+    none_write_dev: UsbDeviceLike = _NoneWriteDev()
+    assert isinstance(none_write_dev, UsbDeviceLike)
 
 
 def test_compute_gs_usb_bittiming_exact() -> None:
@@ -127,14 +190,19 @@ def test_compute_gs_usb_bittiming_exact() -> None:
 
 def test_is_usb_timeout_exc_ignores_type_error() -> None:
     assert not is_usb_timeout_exc(TypeError("unexpected keyword argument 'timeout'"))
-    assert is_usb_timeout_exc(_FakeUsbTimeout("timed out"))
+    assert is_usb_timeout_exc(_FakeUsbTimeoutError("timed out"))
     assert is_usb_timeout_exc(TimeoutError("timed out"))
 
 
 def test_native_bus_batch_rx_and_stock_fallback() -> None:
-    echo = _pack_frame_ts(0, 0x7E0, b"\x02\x10\xC0")
-    rx1 = _pack_frame_ts(GS_USB_NONE_ECHO_ID, 0x7E8, b"\x02\x50\xC0", ts_us=2_500_000)
-    rx2 = _pack_frame_ts(GS_USB_NONE_ECHO_ID, 0x18DAF110 | CAN_EFF_FLAG, b"\xAA\xBB", ts_us=2_600_000)
+    echo = _pack_frame_ts(0, 0x7E0, b"\x02\x10\xc0")
+    rx1 = _pack_frame_ts(GS_USB_NONE_ECHO_ID, 0x7E8, b"\x02\x50\xc0", ts_us=2_500_000)
+    rx2 = _pack_frame_ts(
+        GS_USB_NONE_ECHO_ID,
+        0x18DAF110 | CAN_EFF_FLAG,
+        b"\xaa\xbb",
+        ts_us=2_600_000,
+    )
 
     dev = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [echo + rx1 + rx2])
     released = False
@@ -143,7 +211,12 @@ def test_native_bus_batch_rx_and_stock_fallback() -> None:
         nonlocal released
         released = True
 
-    with NativeGsUsbBus(device=dev, bitrate=500_000, macos_ep1_recover=True, release_fn=_release) as bus:
+    with NativeGsUsbBus(
+        device=dev,
+        bitrate=500_000,
+        macos_ep1_recover=True,
+        release_fn=_release,
+    ) as bus:
         assert bus.batch_rx_enabled is True
         assert bus.hw_timestamps is True
         assert bus.usb_dev is dev
@@ -152,17 +225,23 @@ def test_native_bus_batch_rx_and_stock_fallback() -> None:
 
         f1 = bus.recv(timeout=0.5)
         f2 = bus.recv(timeout=0.5)
-        assert f1 is not None and f1.arbitration_id == 0x7E8 and f1.data == b"\x02\x50\xC0"
+        assert f1 is not None
+        assert f1.arbitration_id == 0x7E8
+        assert f1.data == b"\x02\x50\xc0"
         assert f1.timestamp == pytest.approx(2.5)
-        assert f2 is not None and f2.arbitration_id == 0x18DAF110 and f2.is_extended_id is True
+        assert f2 is not None
+        assert f2.arbitration_id == 0x18DAF110
+        assert f2.is_extended_id is True
         assert dev.read_sizes == [GS_USB_BATCH_RX_READ_SIZE]
 
         # Idle timeout triggers macOS SET_INTERFACE(0, 0) recovery.
         assert bus.recv(timeout=0.1) is None
         assert dev.alt_calls == [(0, 0), (0, 0)]
 
-        bus.send(GsUsbFrame(arbitration_id=0x7E0, data=b"\x02\x10\xC0"))
-        assert len(dev.writes) == 1
+        bus.send(GsUsbFrame(arbitration_id=0x7E0, data=b"\x02\x10\xc0"))
+        bus.send(_FakePythonCanMessage(arbitration_id=0x7DF, data=bytearray(b"\x02\x01\x00")))
+        bus.send(_FakePythonCanMessage(arbitration_id=0x7DF, data=[0x02, 0x01, 0x05]))
+        assert len(dev.writes) == 3
 
     assert released is True
 
@@ -171,7 +250,8 @@ def test_native_bus_batch_rx_and_stock_fallback() -> None:
     with NativeGsUsbBus(device=dev_stock, bitrate=500_000, macos_ep1_recover=False) as bus_stock:
         assert bus_stock.batch_rx_enabled is False
         frame = bus_stock.recv(timeout=0.5)
-        assert frame is not None and frame.arbitration_id == 0x7E8
+        assert frame is not None
+        assert frame.arbitration_id == 0x7E8
         assert dev_stock.read_sizes == [24]
 
 
@@ -259,21 +339,36 @@ def test_ctrl_errors_wrapped_into_gsusb_hierarchy() -> None:
             super().__init__(GS_CAN_MODE_HW_TIMESTAMP)
             self._fail_exc = fail_exc
 
-        def ctrl_transfer(self, bm, req, wv=0, wi=0, data=None, timeout=None):
-            if req == GS_USB_BREQ_BITTIMING:
+        def ctrl_transfer(
+            self,
+            bmRequestType: int,  # noqa: N803
+            bRequest: int,  # noqa: N803
+            wValue: int = 0,  # noqa: N803
+            wIndex: int = 0,  # noqa: N803
+            data_or_wLength: object = None,  # noqa: N803
+            timeout: int | None = None,
+        ) -> bytes:
+            if bRequest == GS_USB_BREQ_BITTIMING:
                 raise self._fail_exc
-            return super().ctrl_transfer(bm, req, wv, wi, data, timeout)
+            return super().ctrl_transfer(
+                bmRequestType,
+                bRequest,
+                wValue,
+                wIndex,
+                data_or_wLength,
+                timeout,
+            )
 
     released: list[str] = []
     with pytest.raises(GsUsbDisconnectedError):
         NativeGsUsbBus(
-            device=_FailCtrlDev(_FakeUsbDisconnect("No such device")),
+            device=_FailCtrlDev(_FakeUsbDisconnectError("No such device")),
             macos_ep1_recover=False,
             release_fn=lambda: released.append("disc"),
         )
     with pytest.raises(GsUsbTimeoutError):
         NativeGsUsbBus(
-            device=_FailCtrlDev(_FakeUsbTimeout("Operation timed out")),
+            device=_FailCtrlDev(_FakeUsbTimeoutError("Operation timed out")),
             macos_ep1_recover=False,
             release_fn=lambda: released.append("to"),
         )
@@ -287,10 +382,12 @@ def test_ctrl_errors_wrapped_into_gsusb_hierarchy() -> None:
 
 
 def test_recv_disconnect_raises_disconnected_error() -> None:
-    dev = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP, [_FakeUsbDisconnect("No such device")])
-    with NativeGsUsbBus(device=dev, bitrate=500_000, macos_ep1_recover=False) as bus:
-        with pytest.raises(GsUsbDisconnectedError):
-            bus.recv(timeout=0.1)
+    dev = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP, [_FakeUsbDisconnectError("No such device")])
+    with (
+        NativeGsUsbBus(device=dev, bitrate=500_000, macos_ep1_recover=False) as bus,
+        pytest.raises(GsUsbDisconnectedError),
+    ):
+        bus.recv(timeout=0.1)
 
 
 def test_candidate_gs_usb_devices_parsing() -> None:
@@ -306,13 +403,16 @@ def test_candidate_gs_usb_devices_parsing() -> None:
         return res
 
     devs, idx = candidate_gs_usb_devices("1", find_fn=_find)
-    assert devs == [d1, d2] and idx == 1
+    assert devs == [d1, d2]
+    assert idx == 1
 
     devs, idx = candidate_gs_usb_devices("128:2", find_fn=_find)
-    assert devs == [d2] and idx == 0
+    assert devs == [d2]
+    assert idx == 0
 
     devs, idx = candidate_gs_usb_devices("BBB", find_fn=_find)
-    assert devs == [d2] and idx == 0
+    assert devs == [d2]
+    assert idx == 0
 
     with pytest.raises(GsUsbError):
         candidate_gs_usb_devices("-1", find_fn=_find)

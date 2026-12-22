@@ -36,8 +36,10 @@ Hardware ISO-TP (when supported by adapter firmware):
 ```python
 from nulz_gsusb import try_open_candlelight_isotp_transport
 
-transport = try_open_candlelight_isotp_transport(channel="0", bitrate=500_000, tx_id=0x7E0, rx_id=0x7E8)
+transport = try_open_candlelight_isotp_transport(
+    channel="0", bitrate=500_000, tx_id=0x7E0, rx_id=0x7E8
+)
 if transport is not None:
     with transport:
-        resp = transport.request(b"\x10\xC0", timeout_s=1.0)
+        resp = transport.request(b"\x10\xc0", timeout_s=1.0)
 ```

@@ -27,6 +27,7 @@ from nulz_gsusb import (
     GsUsbTimeoutError,
     NativeGsUsbBus,
     UsbControlTransferHungError,
+    UsbDeviceLike,
     extract_gs_usb_device_from_python_can,
     open_candlelight_isotp_transport,
     probe_candlelight_isotp,
@@ -63,16 +64,21 @@ class _FakeIsoTpDev:
 
     def ctrl_transfer(
         self,
-        bm_request_type: int,
-        b_request: int,
-        w_value: int = 0,
-        w_index: int = 0,
-        data_or_wlength: object = None,
+        bmRequestType: int,  # noqa: N803
+        bRequest: int,  # noqa: N803
+        wValue: int = 0,  # noqa: N803
+        wIndex: int = 0,  # noqa: N803
+        data_or_wLength: bytes | bytearray | int | None = None,  # noqa: N803
         timeout: int | None = None,
     ) -> bytes:
-        del bm_request_type, w_value, w_index, timeout
-        self.ctrl_calls.append((b_request, len(data_or_wlength) if isinstance(data_or_wlength, (bytes, bytearray)) else int(data_or_wlength or 0)))
-        if b_request == GS_USB_BREQ_ISOTP_INFO:
+        del bmRequestType, wValue, wIndex, timeout
+        req_len = (
+            len(data_or_wLength)
+            if isinstance(data_or_wLength, (bytes, bytearray))
+            else int(data_or_wLength or 0)
+        )
+        self.ctrl_calls.append((bRequest, req_len))
+        if bRequest == GS_USB_BREQ_ISOTP_INFO:
             if self.hang_info or (self.hang_info_after_config and self.active):
                 self._unblock.wait(5.0)
             if not self.supports_isotp:
@@ -87,16 +93,18 @@ class _FakeIsoTpDev:
                 64,
                 0,
             )
-        if b_request == GS_USB_BREQ_ISOTP_CONFIG:
+        if bRequest == GS_USB_BREQ_ISOTP_CONFIG:
             if self.fail_config:
                 raise RuntimeError("Pipe error on ISOTP_CONFIG")
-            flags = struct.unpack_from("<I", bytes(data_or_wlength), 8)[0]
+            assert isinstance(data_or_wLength, (bytes, bytearray))
+            flags = struct.unpack_from("<I", bytes(data_or_wLength), 8)[0]
             self.active = bool(flags & 1)
             return b""
-        if b_request == GS_USB_BREQ_BT_CONST:
+        if bRequest == GS_USB_BREQ_BT_CONST:
             return struct.pack("<10I", 0, 48_000_000, 1, 16, 1, 8, 4, 1, 1024, 1)
-        if b_request == GS_USB_BREQ_MODE:
-            mode = struct.unpack_from("<I", bytes(data_or_wlength), 0)[0]
+        if bRequest == GS_USB_BREQ_MODE:
+            assert isinstance(data_or_wLength, (bytes, bytearray))
+            mode = struct.unpack_from("<I", bytes(data_or_wLength), 0)[0]
             if mode == 0:
                 self.active = False
             return b""
@@ -107,22 +115,34 @@ class _FakeIsoTpDev:
         self.writes.append(bytes(data))
         return len(data)
 
-    def read(self, endpoint: int, size: int, timeout: int | None = None) -> bytes:
-        del endpoint, size, timeout
+    def read(
+        self,
+        endpoint: int,
+        size_or_buffer: int,
+        timeout: int | None = None,
+    ) -> bytes:
+        del endpoint, size_or_buffer, timeout
         item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
+        assert isinstance(item, bytes)
         return item
 
 
 def _pack_isotp_resp(seq: int, status: int, payload: bytes, elapsed_100us: int = 12) -> bytes:
-    return struct.pack("<2sBBHH", GS_ISOTP_PKT_MAGIC, seq, status, len(payload), elapsed_100us) + payload
+    return (
+        struct.pack("<2sBBHH", GS_ISOTP_PKT_MAGIC, seq, status, len(payload), elapsed_100us)
+        + payload
+    )
 
 
 def test_probe_isotp_and_hung_handling() -> None:
-    dev = _FakeIsoTpDev(supports_isotp=True)
+    dev: UsbDeviceLike = _FakeIsoTpDev(supports_isotp=True)
+    assert isinstance(dev, UsbDeviceLike)
     info = probe_candlelight_isotp(dev)
-    assert info is not None and info.version == 1 and info.max_pdu_size == 512
+    assert info is not None
+    assert info.version == 1
+    assert info.max_pdu_size == 512
 
     stock = _FakeIsoTpDev(supports_isotp=False)
     assert probe_candlelight_isotp(stock) is None
@@ -139,7 +159,7 @@ def test_probe_isotp_and_hung_handling() -> None:
 def test_isotp_request_response_and_timeout_status() -> None:
     dev = _FakeIsoTpDev(
         responses=[
-            _pack_isotp_resp(1, GS_ISOTP_OK, b"\x50\xC0", elapsed_100us=45),
+            _pack_isotp_resp(1, GS_ISOTP_OK, b"\x50\xc0", elapsed_100us=45),
             _pack_isotp_resp(2, GS_ISOTP_ERR_TIMEOUT, b""),
             _pack_isotp_resp(3, GS_ISOTP_OK, b""),
         ]
@@ -151,10 +171,12 @@ def test_isotp_request_response_and_timeout_status() -> None:
         released = True
 
     with CandleLightIsoTpTransport(dev, manage_bus=True, release_fn=_release) as tr:
-        resp = tr.request(b"\x10\xC0", timeout_s=1.0)
-        assert resp == b"\x50\xC0"
+        resp = tr.request(b"\x10\xc0", timeout_s=1.0)
+        assert resp == b"\x50\xc0"
         assert tr.last_elapsed_ms == pytest.approx(4.5)
-        assert dev.writes[0][:4] == struct.pack("<2sBB", GS_ISOTP_PKT_MAGIC, 1, GS_ISOTP_CMD_REQUEST)
+        assert dev.writes[0][:4] == struct.pack(
+            "<2sBB", GS_ISOTP_PKT_MAGIC, 1, GS_ISOTP_CMD_REQUEST
+        )
 
         with pytest.raises(GsUsbTimeoutError):
             tr.request(b"\x21\x10", timeout_s=0.5)
@@ -195,7 +217,7 @@ def test_open_isotp_fail_closed_on_stock_and_hung() -> None:
         open_candlelight_isotp_transport(
             channel="0",
             find_fn=lambda **_kw: [stock],
-            claim_fn=lambda _d: (lambda: None),
+            claim_fn=lambda _d: lambda: None,
         )
 
     ghost = _FakeIsoTpDev(hang_info=True, bus=128, address=1)
@@ -204,7 +226,7 @@ def test_open_isotp_fail_closed_on_stock_and_hung() -> None:
             open_candlelight_isotp_transport(
                 channel="0",
                 find_fn=lambda **_kw: [ghost],
-                claim_fn=lambda _d: (lambda: None),
+                claim_fn=lambda _d: lambda: None,
                 ep0_hard_timeout_s=0.06,
             )
     finally:
@@ -218,7 +240,8 @@ def test_extract_gs_usb_device_from_native_bus() -> None:
 
 
 def test_isotp_hung_verify_never_releases_handle_and_ordinary_error_releases_once() -> None:
-    # 1) Hung EP0 during post-config verify inside open_candlelight_isotp_transport -> never calls release()!
+    # 1) Hung EP0 during post-config verify inside open_candlelight_isotp_transport
+    # must never call release().
     hung_verify = _FakeIsoTpDev(supports_isotp=True, bus=128, address=5)
     hung_verify.hang_info_after_config = True
     rel_hung: list[str] = []
@@ -227,14 +250,15 @@ def test_isotp_hung_verify_never_releases_handle_and_ordinary_error_releases_onc
             open_candlelight_isotp_transport(
                 channel="0",
                 find_fn=lambda **_kw: [hung_verify],
-                claim_fn=lambda _d: (lambda: rel_hung.append("hung")),
+                claim_fn=lambda _d: lambda: rel_hung.append("hung"),
                 ep0_hard_timeout_s=0.06,
             )
         assert rel_hung == []
     finally:
         hung_verify._unblock.set()
 
-    # 2) Ordinary failure during ISOTP_CONFIG releases handle exactly once (no leak, no double release).
+    # 2) Ordinary failure during ISOTP_CONFIG releases handle exactly once
+    # (no leak, no double release).
     fail_cfg = _FakeIsoTpDev(supports_isotp=True, bus=128, address=6)
     fail_cfg.fail_config = True
     rel_fail: list[str] = []
@@ -242,7 +266,7 @@ def test_isotp_hung_verify_never_releases_handle_and_ordinary_error_releases_onc
         open_candlelight_isotp_transport(
             channel="0",
             find_fn=lambda **_kw: [fail_cfg],
-            claim_fn=lambda _d: (lambda: rel_fail.append("fail")),
+            claim_fn=lambda _d: lambda: rel_fail.append("fail"),
         )
     assert rel_fail == ["fail"]
 

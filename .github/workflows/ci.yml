@@ -5,17 +5,81 @@ on:
   pull_request:
     branches: [master]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+permissions:
+  contents: read
+
 jobs:
+  static-analysis:
+    name: Static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen
+      - name: Run static analysis checks
+        run: make check
+
   test:
-    runs-on: ubuntu-latest
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen --python "${{ matrix.python-version }}"
       - name: Run pytest
-        run: uv run --python ${{ matrix.python-version }} --with pytest pytest
+        run: uv run --frozen --python "${{ matrix.python-version }}" pytest
+
+  build:
+    name: Build and smoke-test distributions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
       - name: Build wheel and sdist
-        if: matrix.python-version == '3.11'
-        run: uv build
+        run: |
+          rm -rf dist
+          uv build
+      - name: Smoke-test wheel and sdist imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          test "${#wheels[@]}" -eq 1
+          test "${#sdists[@]}" -eq 1
+          expected_version=$(uv run --no-project --python 3.11 python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))["project"]["version"])')
+          smoke_code='import os, nulz_gsusb as ng; expected = os.environ["EXPECTED_VERSION"]; assert ng.__version__ == expected, f"{ng.__version__} != {expected}"; assert hasattr(ng, "NativeGsUsbBus"); assert hasattr(ng, "CandleLightIsoTpTransport")'
+          EXPECTED_VERSION="${expected_version}" uv run --isolated --no-project --python 3.11 --with "${wheels[0]}" python -c "${smoke_code}"
+          EXPECTED_VERSION="${expected_version}" uv run --isolated --no-project --python 3.11 --with "${sdists[0]}" python -c "${smoke_code}"

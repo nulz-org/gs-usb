@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
+import contextlib
 import logging
 import sys
 import threading
 import time
-from typing import Any, Callable
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from nulz_gsusb.errors import (
     GsUsbDisconnectedError,
@@ -44,6 +45,7 @@ from nulz_gsusb.usb_utils import (
     MODE_STRUCT,
     USB_REQ_VENDOR_IFACE_IN,
     USB_REQ_VENDOR_IFACE_OUT,
+    UsbDeviceLike,
     candidate_gs_usb_devices,
     claim_usb_interface,
     compute_gs_usb_bittiming,
@@ -55,7 +57,21 @@ from nulz_gsusb.usb_utils import (
     run_with_hard_timeout,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from types import TracebackType
+
 logger = logging.getLogger("nulz_gsusb.bus")
+
+
+class CanMessageLike(Protocol):
+    """Minimal classic CAN message shape accepted by :meth:`NativeGsUsbBus.send`."""
+
+    @property
+    def arbitration_id(self) -> int: ...
+
+    @property
+    def data(self) -> bytes | bytearray | memoryview | Sequence[int]: ...
 
 
 @dataclass(frozen=True)
@@ -88,12 +104,16 @@ class GsUsbFrame:
     is_rx: bool = True
 
 
-def _unpack_gs_frame(data: bytes, offset: int, *, hw_timestamps: bool) -> GsUsbFrame:
+def _unpack_gs_frame(data: bytes | bytearray, offset: int, *, hw_timestamps: bool) -> GsUsbFrame:
     if hw_timestamps:
-        echo_id, raw_id, dlc, _ch, _flags, _res, raw_data, ts_us = FRAME_TS_STRUCT.unpack_from(data, offset)
+        echo_id, raw_id, dlc, _ch, _flags, _res, raw_data, ts_us = FRAME_TS_STRUCT.unpack_from(
+            data, offset
+        )
         ts_s = ts_us / 1_000_000.0
     else:
-        echo_id, raw_id, dlc, _ch, _flags, _res, raw_data = FRAME_NO_TS_STRUCT.unpack_from(data, offset)
+        echo_id, raw_id, dlc, _ch, _flags, _res, raw_data = FRAME_NO_TS_STRUCT.unpack_from(
+            data, offset
+        )
         ts_s = time.time()
     is_ext = bool(raw_id & CAN_EFF_FLAG)
     is_rtr = bool(raw_id & CAN_RTR_FLAG)
@@ -117,7 +137,7 @@ class NativeGsUsbBus:
 
     supports_nonblocking_flush = False
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         channel: str | int = "0",
@@ -128,9 +148,9 @@ class NativeGsUsbBus:
         receive_own_messages: bool = False,
         enable_batch_rx: bool = True,
         macos_ep1_recover: bool | None = None,
-        device: Any = None,
+        device: UsbDeviceLike | None = None,
         release_fn: Callable[[], None] | None = None,
-        find_fn: Callable[..., list[Any]] | None = None,
+        find_fn: Callable[..., Sequence[Any]] | None = None,
         claim_fn: Callable[[Any], Callable[[], None]] | None = None,
         ep0_hard_timeout_s: float | None = None,
         bt_const: GsUsbCapability | tuple[int, ...] | None = None,
@@ -138,7 +158,9 @@ class NativeGsUsbBus:
         self._bitrate = int(bitrate)
         self._receive_own_messages = bool(receive_own_messages)
         self._enable_batch_rx = bool(enable_batch_rx)
-        self._macos_ep1_recover = (sys.platform == "darwin") if macos_ep1_recover is None else bool(macos_ep1_recover)
+        self._macos_ep1_recover = (
+            (sys.platform == "darwin") if macos_ep1_recover is None else bool(macos_ep1_recover)
+        )
         self._ep0_hard_timeout_s = ep0_hard_timeout_s
         self._ctrl_lock = threading.Lock()
         self._tx_lock = threading.Lock()
@@ -149,25 +171,7 @@ class NativeGsUsbBus:
         self.channel: int = 0
 
         if device is not None:
-            dev = device
-            rel = release_fn
-            try:
-                if bt_const is not None:
-                    cap = bt_const if isinstance(bt_const, GsUsbCapability) else GsUsbCapability(*bt_const)
-                else:
-                    cap = self._read_bt_const(dev)
-            except UsbControlTransferHungError as exc:
-                self._closed = True
-                self._ep0_hung = True
-                raise GsUsbDisconnectedError(str(exc)) from exc
-            except Exception:
-                self._closed = True
-                if rel is not None:
-                    try:
-                        rel()
-                    except Exception:
-                        pass
-                raise
+            dev, rel, cap = self._init_explicit_device(device, release_fn, bt_const)
         else:
             dev, rel, cap = self._select_and_claim(
                 channel=channel,
@@ -177,7 +181,7 @@ class NativeGsUsbBus:
                 claim_fn=claim_fn,
             )
 
-        self._dev = dev
+        self._dev: UsbDeviceLike = dev
         self._release_fn = rel
         self.capability: GsUsbCapability = cap
         self.device_flags: int = 0
@@ -185,6 +189,42 @@ class NativeGsUsbBus:
         self._batch_rx_enabled: bool = False
         self._frame_size: int = FRAME_NO_TS_STRUCT.size
 
+        self._start_or_cleanup(flags=flags)
+
+    def _is_closed(self) -> bool:
+        return self._closed
+
+    def _is_ep0_hung(self) -> bool:
+        return self._ep0_hung
+
+    def _init_explicit_device(
+        self,
+        device: UsbDeviceLike,
+        release_fn: Callable[[], None] | None,
+        bt_const: GsUsbCapability | tuple[int, ...] | None,
+    ) -> tuple[UsbDeviceLike, Callable[[], None] | None, GsUsbCapability]:
+        try:
+            if bt_const is not None:
+                cap = (
+                    bt_const
+                    if isinstance(bt_const, GsUsbCapability)
+                    else GsUsbCapability(*bt_const)
+                )
+            else:
+                cap = self._read_bt_const(device)
+        except UsbControlTransferHungError as exc:
+            self._closed = True
+            self._ep0_hung = True
+            raise GsUsbDisconnectedError(str(exc)) from exc
+        except Exception:
+            self._closed = True
+            if release_fn is not None:
+                with contextlib.suppress(Exception):
+                    release_fn()
+            raise
+        return device, release_fn, cap
+
+    def _start_or_cleanup(self, *, flags: int | None) -> None:
         try:
             self._configure_and_start(flags=flags)
         except UsbControlTransferHungError as exc:
@@ -196,22 +236,25 @@ class NativeGsUsbBus:
             raise GsUsbDisconnectedError(str(exc)) from exc
         except Exception:
             self._closed = True
-            if self._release_fn is not None and not self._ep0_hung:
-                try:
+            if self._release_fn is not None and not self._is_ep0_hung():
+                with contextlib.suppress(Exception):
                     self._release_fn()
-                except Exception:
-                    pass
                 self._release_fn = None
             raise
 
-    def __enter__(self) -> NativeGsUsbBus:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
         self.shutdown()
 
     @property
-    def usb_dev(self) -> Any:
+    def usb_dev(self) -> UsbDeviceLike:
         """Underlying ``usb.core.Device`` handle for hardware ISO-TP handoff."""
         return self._dev
 
@@ -229,7 +272,7 @@ class NativeGsUsbBus:
 
     def _ctrl_out(
         self,
-        dev: Any,
+        dev: UsbDeviceLike,
         breq: int,
         payload: bytes,
         *,
@@ -249,20 +292,20 @@ class NativeGsUsbBus:
                     timeout_ms=timeout_ms,
                     hard_timeout_s=self._ep0_hard_timeout_s,
                 )
-        except UsbControlTransferHungError:
-            raise
-        except GsUsbError:
+        except (UsbControlTransferHungError, GsUsbError):
             raise
         except Exception as exc:
             if is_usb_disconnect_exc(exc):
-                raise GsUsbDisconnectedError(f"gs_usb USB disconnected during ctrl 0x{breq:02X}: {exc}") from exc
+                raise GsUsbDisconnectedError(
+                    f"gs_usb USB disconnected during ctrl 0x{breq:02X}: {exc}"
+                ) from exc
             if is_usb_timeout_exc(exc):
                 raise GsUsbTimeoutError(f"gs_usb USB ctrl 0x{breq:02X} timed out: {exc}") from exc
             raise GsUsbError(f"gs_usb USB ctrl 0x{breq:02X} failed: {exc}") from exc
 
     def _ctrl_in(
         self,
-        dev: Any,
+        dev: UsbDeviceLike,
         breq: int,
         length: int,
         *,
@@ -284,23 +327,52 @@ class NativeGsUsbBus:
                         hard_timeout_s=self._ep0_hard_timeout_s,
                     )
                 )
-        except UsbControlTransferHungError:
-            raise
-        except GsUsbError:
+        except (UsbControlTransferHungError, GsUsbError):
             raise
         except Exception as exc:
             if is_usb_disconnect_exc(exc):
-                raise GsUsbDisconnectedError(f"gs_usb USB disconnected during ctrl 0x{breq:02X}: {exc}") from exc
+                raise GsUsbDisconnectedError(
+                    f"gs_usb USB disconnected during ctrl 0x{breq:02X}: {exc}"
+                ) from exc
             if is_usb_timeout_exc(exc):
                 raise GsUsbTimeoutError(f"gs_usb USB ctrl 0x{breq:02X} timed out: {exc}") from exc
             raise GsUsbError(f"gs_usb USB ctrl 0x{breq:02X} failed: {exc}") from exc
 
-    def _read_bt_const(self, dev: Any) -> GsUsbCapability:
+    def _read_bt_const(self, dev: UsbDeviceLike) -> GsUsbCapability:
         """Read-only liveness and capability probe (never disturbs non-target adapters)."""
         bt_raw = self._ctrl_in(dev, GS_USB_BREQ_BT_CONST, BT_CONST_STRUCT.size)
         if len(bt_raw) != BT_CONST_STRUCT.size:
             raise GsUsbError(f"unexpected GS_USB_BREQ_BT_CONST length {len(bt_raw)}")
         return GsUsbCapability(*BT_CONST_STRUCT.unpack(bt_raw))
+
+    def _probe_candidate(
+        self,
+        dev: UsbDeviceLike,
+        rel: Callable[[], None],
+        *,
+        live_seen: int,
+        target_idx: int,
+        hung_addrs: list[str],
+    ) -> tuple[GsUsbCapability | None, int, Exception | None]:
+        try:
+            cap = self._read_bt_const(dev)
+        except UsbControlTransferHungError as exc:
+            # Do not call release()/dispose_resources() while the daemon probe thread
+            # is still blocked inside libusb_control_transfer on this handle.
+            logger.warning("%s", exc)
+            hung_addrs.append(format_usb_dev_addr(dev))
+            return None, live_seen, None
+        except Exception as exc:  # noqa: BLE001
+            with contextlib.suppress(Exception):
+                rel()
+            return None, live_seen, exc
+
+        if live_seen != target_idx:
+            with contextlib.suppress(Exception):
+                rel()
+            return None, live_seen + 1, None
+
+        return cap, live_seen, None
 
     def _select_and_claim(
         self,
@@ -308,9 +380,9 @@ class NativeGsUsbBus:
         channel: str | int,
         bus: int | None,
         address: int | None,
-        find_fn: Callable[..., list[Any]] | None,
+        find_fn: Callable[..., Sequence[Any]] | None,
         claim_fn: Callable[[Any], Callable[[], None]] | None,
-    ) -> tuple[Any, Callable[[], None], GsUsbCapability]:
+    ) -> tuple[UsbDeviceLike, Callable[[], None], GsUsbCapability]:
         devs, target_idx = candidate_gs_usb_devices(
             channel,
             bus=bus,
@@ -338,46 +410,41 @@ class NativeGsUsbBus:
                     live_seen += 1
                 continue
 
-            try:
-                cap = self._read_bt_const(dev)
-            except UsbControlTransferHungError as exc:
-                # Do not call release()/dispose_resources() while the daemon probe thread
-                # is still blocked inside libusb_control_transfer on this handle.
-                logger.warning("%s", exc)
-                hung_addrs.append(format_usb_dev_addr(dev))
+            cap, live_seen, probe_err = self._probe_candidate(
+                dev,
+                rel,
+                live_seen=live_seen,
+                target_idx=target_idx,
+                hung_addrs=hung_addrs,
+            )
+            if probe_err is not None:
+                last_claim_err = probe_err
                 continue
-            except Exception as exc:
-                last_claim_err = exc
-                try:
-                    rel()
-                except Exception:
-                    pass
-                continue
-
-            if live_seen != target_idx:
-                try:
-                    rel()
-                except Exception:
-                    pass
-                live_seen += 1
-                continue
-
-            return dev, rel, cap
+            if cap is not None:
+                return dev, rel, cap
 
         if hung_addrs:
             joined = ", ".join(hung_addrs)
             raise GsUsbDisconnectedError(
                 f"gs_usb USB device(s) at {joined} did not complete EP0 control transfer "
-                "(unresponsive macOS USB handle or stale virtual port; reconnect the adapter or restart the USB bridge)"
+                "(unresponsive macOS USB handle or stale virtual port; reconnect the adapter or "
+                "restart the USB bridge)"
             )
         if last_claim_err is not None:
-            raise GsUsbError(f"failed to open gs_usb device for channel {channel!r}: {last_claim_err}") from last_claim_err
+            raise GsUsbError(
+                f"failed to open gs_usb device for channel {channel!r}: {last_claim_err}"
+            ) from last_claim_err
         raise GsUsbError(f"no active gs_usb/candleLight USB device found for channel {channel!r}")
 
     def _configure_and_start(self, *, flags: int | None) -> None:
         # Host byte-order marker (0x0000BEEF, wValue=1 per Linux gs_usb) and clean
         # CAN reset (never libusb_reset_device()) on the selected target device only.
-        self._ctrl_out(self._dev, GS_USB_BREQ_HOST_FORMAT, HOST_FORMAT_STRUCT.pack(0x0000BEEF), w_value=1)
+        self._ctrl_out(
+            self._dev,
+            GS_USB_BREQ_HOST_FORMAT,
+            HOST_FORMAT_STRUCT.pack(0x0000BEEF),
+            w_value=1,
+        )
         self._ctrl_out(self._dev, GS_USB_BREQ_MODE, MODE_STRUCT.pack(GS_CAN_MODE_RESET, 0))
         cap = self.capability
         prop_seg, phase_seg1, phase_seg2, sjw, brp = compute_gs_usb_bittiming(
@@ -418,7 +485,7 @@ class NativeGsUsbBus:
         if not callable(set_alt):
             return
         with self._tx_lock, self._ctrl_lock:
-            if self._closed:
+            if self._is_closed():
                 return
             try:
                 hard_s = self._ep0_hard_timeout_s if self._ep0_hard_timeout_s is not None else 2.0
@@ -426,17 +493,19 @@ class NativeGsUsbBus:
                     run_with_hard_timeout(
                         lambda: set_alt(0, 0),
                         hard_timeout_s=hard_s,
-                        desc=f"USB SET_INTERFACE(0,0) recovery on {format_usb_dev_addr(self._dev)}",
+                        desc=(
+                            f"USB SET_INTERFACE(0,0) recovery on {format_usb_dev_addr(self._dev)}"
+                        ),
                     )
                 else:
                     set_alt(0, 0)
             except UsbControlTransferHungError as exc:
                 self._ep0_hung = True
                 raise GsUsbDisconnectedError(str(exc)) from exc
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("gs_usb EP1 IN SET_INTERFACE(0,0) recovery failed: %s", exc)
 
-    def send_frame(
+    def send_frame(  # noqa: PLR0913
         self,
         can_id: int,
         data: bytes,
@@ -447,7 +516,7 @@ class NativeGsUsbBus:
         timeout_s: float | None = 1.0,
     ) -> None:
         """Transmit one classic CAN frame over ``EP2 OUT``."""
-        if self._closed:
+        if self._is_closed():
             raise GsUsbDisconnectedError("gs_usb bus is closed")
         raw_id = int(can_id) & (CAN_EFF_MASK if is_extended_id else CAN_SFF_MASK)
         if is_extended_id:
@@ -463,7 +532,7 @@ class NativeGsUsbBus:
         timeout_ms = 1000 if timeout_s is None else max(1, round(float(timeout_s) * 1000.0))
 
         with self._tx_lock:
-            if self._closed:
+            if self._is_closed():
                 raise GsUsbDisconnectedError("gs_usb bus is closed")
             echo_id = self._tx_seq & 0x7FFFFFFF
             self._tx_seq = (self._tx_seq + 1) & 0x7FFFFFFF
@@ -478,7 +547,7 @@ class NativeGsUsbBus:
                     raise GsUsbDisconnectedError(f"gs_usb send disconnected: {exc}") from exc
                 raise GsUsbError(f"gs_usb send failed: {exc}") from exc
 
-    def send(self, msg: Any, timeout: float | None = None) -> None:
+    def send(self, msg: CanMessageLike, timeout: float | None = None) -> None:
         """``python-can``-compatible ``send(msg, timeout=...)`` entrypoint."""
         self.send_frame(
             int(msg.arbitration_id),
@@ -496,9 +565,31 @@ class NativeGsUsbBus:
                 return frame
         return None
 
+    def _read_rx_buffer(self, read_size: int, timeout_ms: int) -> bytes | bytearray | None:
+        try:
+            raw = self._dev.read(GS_USB_ENDPOINT_IN, read_size, timeout=timeout_ms)
+        except Exception as exc:
+            if self._is_closed():
+                return None
+            if is_usb_disconnect_exc(exc):
+                raise GsUsbDisconnectedError(f"gs_usb device disconnected: {exc}") from exc
+            if is_usb_timeout_exc(exc):
+                if self._macos_ep1_recover:
+                    self._recover_ep1_after_timeout()
+                return None
+            raise GsUsbError(f"gs_usb read failed: {exc}") from exc
+        return raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
+
+    def _enqueue_and_pop(self, buf: bytes | bytearray, fsize: int) -> GsUsbFrame | None:
+        if len(buf) < fsize:
+            return None
+        for off in range(0, len(buf) - fsize + 1, fsize):
+            self._rx_queue.append(_unpack_gs_frame(buf, off, hw_timestamps=self._hw_timestamps))
+        return self._pop_next_queued()
+
     def recv(self, timeout: float | None = None) -> GsUsbFrame | None:
         """Receive one classic CAN frame (unpacking batched Bulk IN transfers transparently)."""
-        if self._closed:
+        if self._is_closed():
             return None
 
         queued = self._pop_next_queued()
@@ -513,54 +604,33 @@ class NativeGsUsbBus:
         deadline = None if timeout is None else (time.monotonic() + float(timeout))
         read_size = GS_USB_BATCH_RX_READ_SIZE if self._batch_rx_enabled else self._frame_size
         fsize = self._frame_size
+        result: GsUsbFrame | None = None
 
-        while not self._closed:
-            if deadline is None:
-                timeout_ms = 0
-            else:
+        while not self._is_closed():
+            timeout_ms = 0
+            if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    return None
+                    break
                 timeout_ms = max(1, round(rem * 1000.0))
 
-            try:
-                raw = self._dev.read(GS_USB_ENDPOINT_IN, read_size, timeout=timeout_ms)
-            except Exception as exc:
-                if self._closed:
-                    return None
-                if is_usb_disconnect_exc(exc):
-                    raise GsUsbDisconnectedError(f"gs_usb device disconnected: {exc}") from exc
-                if is_usb_timeout_exc(exc):
-                    if self._macos_ep1_recover:
-                        self._recover_ep1_after_timeout()
-                    return None
-                raise GsUsbError(f"gs_usb read failed: {exc}") from exc
+            buf = self._read_rx_buffer(read_size, timeout_ms)
+            if buf is None:
+                break
 
-            buf = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
-            n_bytes = len(buf)
-            if n_bytes < fsize:
-                if deadline is not None and time.monotonic() >= deadline:
-                    return None
-                continue
+            result = self._enqueue_and_pop(buf, fsize)
+            if result is not None or (deadline is not None and time.monotonic() >= deadline):
+                break
 
-            for off in range(0, n_bytes - fsize + 1, fsize):
-                self._rx_queue.append(_unpack_gs_frame(buf, off, hw_timestamps=self._hw_timestamps))
-
-            frame = self._pop_next_queued()
-            if frame is not None:
-                return frame
-            if deadline is not None and time.monotonic() >= deadline:
-                return None
-
-        return None
+        return result
 
     def shutdown(self) -> None:
         """Stop the CAN channel and release the USB interface cleanly (idempotent)."""
-        if self._closed:
+        if self._is_closed():
             return
         self._closed = True
         self._rx_queue.clear()
-        if self._ep0_hung:
+        if self._is_ep0_hung():
             # Skip EP0 RESET and release_fn()/dispose_resources() while a hung
             # EP0 watchdog thread is still blocked in libusb on this handle.
             self._release_fn = None
@@ -575,23 +645,23 @@ class NativeGsUsbBus:
                     0,
                     MODE_STRUCT.pack(GS_CAN_MODE_RESET, 0),
                     timeout_ms=300,
-                    hard_timeout_s=self._ep0_hard_timeout_s if self._ep0_hard_timeout_s is not None else 1.0,
+                    hard_timeout_s=(
+                        self._ep0_hard_timeout_s if self._ep0_hard_timeout_s is not None else 1.0
+                    ),
                 )
         except UsbControlTransferHungError as exc:
-            # Skip release()/dispose_resources() if EP0 is hung to avoid concurrent libusb_close UAF.
+            # Skip release()/dispose_resources() if EP0 is hung to avoid libusb_close UAF.
             logger.warning("%s", exc)
             self._ep0_hung = True
             self._release_fn = None
             return
         except Exception:
-            pass
+            logger.debug("gs_usb shutdown MODE(RESET) ignored", exc_info=True)
         if self._release_fn is not None:
             rel = self._release_fn
             self._release_fn = None
-            try:
+            with contextlib.suppress(Exception):
                 rel()
-            except Exception:
-                pass
 
     def close(self) -> None:
         self.shutdown()

@@ -29,7 +29,19 @@ classifiers = [
 
 [project.optional-dependencies]
 libusb = ["libusb-package>=1.0.26.1"]
-dev = ["pytest>=8.3"]
+
+[dependency-groups]
+dev = [
+    "actionlint-py>=1.7.12.25",
+    "deptry>=0.25.1",
+    "pre-commit>=4.7.0",
+    "pytest>=8.3",
+    "ruff>=0.17.8",
+    "shellcheck-py>=0.12.0.1",
+    "tombi>=1.12.1",
+    "ty>=1.5.0",
+    "vulture>=2.16",
+]
 
 [project.urls]
 Homepage = "https://github.com/nulz-org/gs-usb"
@@ -39,6 +51,91 @@ Issues = "https://github.com/nulz-org/gs-usb/issues"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.uv]
+default-groups = ["dev"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["-q"]
+
+[tool.file_limits]
+max_lines = 800
+test_max_lines = 1500
+exclude = [
+    ".git",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "build",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    # Formatter conflicts
+    "COM812",
+    "ISC001",
+    # Docstrings
+    "D",
+    # License lives in root LICENSE
+    "CPY001",
+    # Allow inline exception message literals and f-strings
+    "EM101",
+    "EM102",
+    "TRY003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "ANN",
+    "INP001",
+    "PLR0913",
+    "PLR0917",
+    "PLR2004",
+    "PT011",
+    "S101",
+    "SLF001",
+]
+"scripts/**/*.py" = [
+    "INP001",
+]
+"scripts/vulture_whitelist.py" = ["ALL"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["src", "tests", "scripts"]
+exclude = ["scripts/vulture_whitelist.py"]
+
+[tool.ty.rules]
+all = "error"
+# typing.override is stdlib only in Python 3.12+; project targets Python 3.11.
+missing-override-decorator = "ignore"
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.deptry]
+known_first_party = ["nulz_gsusb"]
+extend_exclude = ["scripts/vulture_whitelist.py"]
+
+[tool.deptry.package_module_name_map]
+pyusb = "usb"
+libusb-package = "libusb_package"
+
+[tool.deptry.per_rule_ignores]
+# Optional extra loaded dynamically via importlib in ensure_pyusb_libusb_backend().
+DEP002 = ["libusb-package"]
+
+[tool.vulture]
+paths = ["src", "scripts"]
+min_confidence = 80
