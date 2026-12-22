@@ -228,20 +228,19 @@ def ctrl_transfer_bounded(  # noqa: PLR0913, PLR0917
 ) -> Any:  # noqa: ANN401
     """Invoke ``ctrl_transfer`` with an OS-independent watchdog on macOS."""
     eff_timeout_ms = int(timeout_ms)
-    if hard_timeout_s is None and sys.platform != "darwin":
-        return usb_dev.ctrl_transfer(
-            bm_request_type,
-            b_request,
-            w_value,
-            w_index,
-            data_or_wlength,
-            timeout=eff_timeout_ms,
-        )
-    eff_hard_s = (
-        float(hard_timeout_s)
-        if hard_timeout_s is not None
-        else max(1.5, (eff_timeout_ms / 1000.0) + 1.0)
-    )
+    if hard_timeout_s is None:
+        if sys.platform != "darwin":
+            return usb_dev.ctrl_transfer(
+                bm_request_type,
+                b_request,
+                w_value,
+                w_index,
+                data_or_wlength,
+                timeout=eff_timeout_ms,
+            )
+        eff_hard_s = max(1.5, (eff_timeout_ms / 1000.0) + 1.0)
+    else:
+        eff_hard_s = float(hard_timeout_s)
     return run_with_hard_timeout(
         lambda: usb_dev.ctrl_transfer(
             bm_request_type,
@@ -278,17 +277,15 @@ def read_usb_product_safe(
                 with contextlib.suppress(Exception):
                     dev.default_timeout = prev_timeout
 
-    if hard_timeout_s is None and sys.platform != "darwin":
-        try:
-            return _read(), False
-        except Exception:  # noqa: BLE001
-            return "", False
-
-    eff_hard = (
-        float(hard_timeout_s)
-        if hard_timeout_s is not None
-        else max(0.6, (timeout_ms / 1000.0) + 0.4)
-    )
+    if hard_timeout_s is None:
+        if sys.platform != "darwin":
+            try:
+                return _read(), False
+            except Exception:  # noqa: BLE001
+                return "", False
+        eff_hard = max(0.6, (timeout_ms / 1000.0) + 0.4)
+    else:
+        eff_hard = float(hard_timeout_s)
     try:
         return (
             str(
