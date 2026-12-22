@@ -1,0 +1,34 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --force-exclude
+        language: system
+        types: [python]
+      - id: ruff-format-check
+        name: ruff format --check
+        entry: uv run ruff format --check --force-exclude
+        language: system
+        types_or: [python, markdown]
+      - id: file-limits
+        name: file line limits
+        entry: uv run python scripts/check_file_limits.py
+        language: system
+        types: [python]
+      - id: shellcheck
+        name: shellcheck
+        entry: uv run shellcheck
+        language: system
+        types: [shell]
+      - id: actionlint
+        name: actionlint
+        entry: uv run actionlint -shellcheck shellcheck
+        language: system
+        pass_filenames: false
+        files: ^\.github/(workflows|actions)/.*\.ya?ml$
+      - id: tombi-lint
+        name: tombi lint
+        entry: uv run tombi lint --offline --error-on-warnings
+        language: system
+        types: [toml]

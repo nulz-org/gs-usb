@@ -5,27 +5,109 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  static-analysis:
+    name: Static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen
+      - name: Run static analysis checks
+        run: make check
+
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen --python "${{ matrix.python-version }}"
       - name: Run pytest
-        run: uv run --python 3.11 --with pytest pytest
-      - name: Build wheel and sdist
-        run: uv build
-      - name: Compute SHA256SUMS
+        run: uv run --frozen --python "${{ matrix.python-version }}" pytest
+
+  release:
+    name: Build and publish release
+    needs: [static-analysis, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - name: Validate release tag matches package version
+        shell: bash
         run: |
+          set -euo pipefail
+          version=$(uv run --no-project --python 3.11 python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))["project"]["version"])')
+          if [[ "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match pyproject.toml version v${version}"
+            exit 1
+          fi
+      - name: Build and smoke-test wheel and sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf dist
+          uv build
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          test "${#wheels[@]}" -eq 1
+          test "${#sdists[@]}" -eq 1
+          expected_version="${GITHUB_REF_NAME#v}"
+          smoke_code='import os, nulz_gsusb as ng; expected = os.environ["EXPECTED_VERSION"]; assert ng.__version__ == expected, f"{ng.__version__} != {expected}"; assert hasattr(ng, "NativeGsUsbBus"); assert hasattr(ng, "CandleLightIsoTpTransport")'
+          EXPECTED_VERSION="${expected_version}" uv run --isolated --no-project --python 3.11 --with "${wheels[0]}" python -c "${smoke_code}"
+          EXPECTED_VERSION="${expected_version}" uv run --isolated --no-project --python 3.11 --with "${sdists[0]}" python -c "${smoke_code}"
+      - name: Compute SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
           cd dist
-          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS.txt
       - name: Publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes

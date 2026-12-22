@@ -2,17 +2,34 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 import logging
 import struct
 import sys
 import threading
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
 from nulz_gsusb.errors import GsUsbError, UsbControlTransferHungError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 logger = logging.getLogger("nulz_gsusb")
 
 _LIBUSB_PATCH_LOCK = threading.Lock()
+_T = TypeVar("_T")
+
+_ERRNO_ETIMEDOUT_MACOS = 60
+_ERRNO_ETIMEDOUT_LINUX = 110
+_ERRNO_ENXIO = 6
+_ERRNO_ENODEV = 19
+_ERRNO_EBUSY = 16
+_LIBUSB_ERROR_NO_DEVICE = -4
+_LIBUSB_ERROR_BUSY = -6
+_LIBUSB_ERROR_TIMEOUT = -7
+_MAX_BITRATE_REL_ERROR = 0.005
+_MIN_PROP_SEG_TSEG1 = 2
 
 # Standard gs_usb / candleLight USB VID:PID pairs.
 GS_USB_VID_PIDS: tuple[tuple[int, int], ...] = (
@@ -26,7 +43,7 @@ GS_USB_ENDPOINT_IN = 0x81
 GS_USB_ENDPOINT_OUT = 0x02
 
 USB_REQ_VENDOR_IFACE_OUT = 0x41  # DIR_OUT | TYPE_VENDOR | RECIP_INTERFACE
-USB_REQ_VENDOR_IFACE_IN = 0xC1   # DIR_IN  | TYPE_VENDOR | RECIP_INTERFACE
+USB_REQ_VENDOR_IFACE_IN = 0xC1  # DIR_IN  | TYPE_VENDOR | RECIP_INTERFACE
 
 GS_USB_BREQ_HOST_FORMAT = 0x00
 GS_USB_BREQ_BITTIMING = 0x01
@@ -60,54 +77,71 @@ FRAME_TS_STRUCT = struct.Struct("<IIBBBB8sI")
 
 
 @runtime_checkable
-class UsbDeviceLike(Protocol):
+class UsbCtrlTransferLike(Protocol):
+    """Minimal EP0 control-transfer surface required by :func:`ctrl_transfer_bounded`."""
+
+    def ctrl_transfer(  # noqa: PLR0913, PLR0917
+        self,
+        bmRequestType: int,  # noqa: N803
+        bRequest: int,  # noqa: N803
+        wValue: int = 0,  # noqa: N803
+        wIndex: int = 0,  # noqa: N803
+        data_or_wLength: Any = None,  # noqa: ANN401, N803
+        timeout: int | None = None,
+    ) -> Any: ...  # noqa: ANN401
+
+
+@runtime_checkable
+class UsbDeviceLike(UsbCtrlTransferLike, Protocol):
     """Minimal subset of ``usb.core.Device`` required by ``nulz_gsusb``."""
 
-    def ctrl_transfer(
+    def write(self, endpoint: int, data: bytes, timeout: int | None = None) -> int | None: ...
+
+    def read(self, endpoint: int, size_or_buffer: int, timeout: int | None = None) -> Any: ...  # noqa: ANN401
+
+
+class _PatchedGetBackend:
+    """Callable wrapper marking ``pyusb``'s ``libusb1.get_backend`` as patched."""
+
+    _nulz_libusb_package_patched: bool = True
+
+    def __init__(
         self,
-        bmRequestType: int,
-        bRequest: int,
-        wValue: int = 0,
-        wIndex: int = 0,
-        data_or_wLength: Any = None,
-        timeout: int | None = None,
-    ) -> Any: ...
+        orig_get_backend: Callable[..., Any],
+        find_library: Callable[..., Any],
+    ) -> None:
+        self._orig_get_backend = orig_get_backend
+        self._find_library = find_library
 
-    def write(self, endpoint: int, data: bytes, timeout: int | None = None) -> int: ...
-
-    def read(self, endpoint: int, size_or_buffer: int, timeout: int | None = None) -> Any: ...
+    def __call__(self, find_library: Any = None) -> Any:  # noqa: ANN401
+        if find_library is None:
+            try:
+                backend = self._orig_get_backend(find_library=self._find_library)
+            except Exception:  # noqa: BLE001
+                backend = None
+            if backend is not None:
+                return backend
+        return self._orig_get_backend(find_library=find_library)
 
 
 def ensure_pyusb_libusb_backend() -> bool:
     """Wire bundled ``libusb_package`` into ``pyusb``'s ``libusb1`` backend when installed."""
     with _LIBUSB_PATCH_LOCK:
         try:
-            import libusb_package
-            import usb.backend.libusb1 as libusb1
-        except Exception:
+            libusb_package = importlib.import_module("libusb_package")
+            from usb.backend import libusb1  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
             return False
 
         if getattr(libusb1.get_backend, "_nulz_libusb_package_patched", False):
             return True
 
-        orig_get_backend = libusb1.get_backend
-
-        def _wrapped_get_backend(find_library: Any = None) -> Any:
-            if find_library is None:
-                try:
-                    backend = orig_get_backend(find_library=libusb_package.find_library)
-                except Exception:
-                    backend = None
-                if backend is not None:
-                    return backend
-            return orig_get_backend(find_library=find_library)
-
-        _wrapped_get_backend._nulz_libusb_package_patched = True  # type: ignore[attr-defined]
-        libusb1.get_backend = _wrapped_get_backend  # type: ignore[assignment]
+        wrapped = _PatchedGetBackend(libusb1.get_backend, libusb_package.find_library)
+        cast("Any", libusb1).get_backend = wrapped
         return True
 
 
-def format_usb_dev_addr(dev: Any) -> str:
+def format_usb_dev_addr(dev: object) -> str:
     """Return ``"<bus>:<address>"`` when available, otherwise ``"unknown"``."""
     bus = getattr(dev, "bus", None)
     addr = getattr(dev, "address", None)
@@ -122,18 +156,18 @@ def is_usb_timeout_exc(exc: Exception) -> bool:
     if isinstance(exc, TimeoutError):
         return True
     errno = getattr(exc, "errno", None)
-    if errno in (60, 110):  # ETIMEDOUT on macOS (60) and Linux (110)
+    if errno in (_ERRNO_ETIMEDOUT_MACOS, _ERRNO_ETIMEDOUT_LINUX):
         return True
-    if getattr(exc, "backend_error_code", None) == -7:  # LIBUSB_ERROR_TIMEOUT
+    if getattr(exc, "backend_error_code", None) == _LIBUSB_ERROR_TIMEOUT:
         return True
     return "timed out" in str(exc).lower()
 
 
 def is_usb_disconnect_exc(exc: Exception) -> bool:
     errno = getattr(exc, "errno", None)
-    if errno in (6, 19):  # ENXIO / ENODEV
+    if errno in (_ERRNO_ENXIO, _ERRNO_ENODEV):
         return True
-    if getattr(exc, "backend_error_code", None) == -4:  # LIBUSB_ERROR_NO_DEVICE
+    if getattr(exc, "backend_error_code", None) == _LIBUSB_ERROR_NO_DEVICE:
         return True
     text = str(exc).lower()
     return "no such device" in text or "disconnected" in text
@@ -141,23 +175,23 @@ def is_usb_disconnect_exc(exc: Exception) -> bool:
 
 def is_usb_busy_exc(exc: Exception) -> bool:
     errno = getattr(exc, "errno", None)
-    if errno == 16:  # EBUSY
+    if errno == _ERRNO_EBUSY:
         return True
-    if getattr(exc, "backend_error_code", None) == -6:  # LIBUSB_ERROR_BUSY
+    if getattr(exc, "backend_error_code", None) == _LIBUSB_ERROR_BUSY:
         return True
     text = str(exc).lower()
     return "resource busy" in text or "busy" in text
 
 
 def run_with_hard_timeout(
-    fn: Callable[[], Any],
+    fn: Callable[[], _T],
     *,
     hard_timeout_s: float,
     desc: str,
-) -> Any:
+) -> _T:
     """Run ``fn`` on a daemon thread and raise ``UsbControlTransferHungError`` if it stalls."""
     done = threading.Event()
-    result_box: list[Any] = []
+    result_box: list[_T] = []
     exc_box: list[BaseException] = []
 
     def _worker() -> None:
@@ -173,24 +207,25 @@ def run_with_hard_timeout(
     if not done.wait(max(0.05, float(hard_timeout_s))):
         raise UsbControlTransferHungError(
             f"{desc} did not complete within {hard_timeout_s:.1f}s "
-            "(unresponsive macOS USB handle or stale virtual port; reconnect the adapter or restart the USB bridge)"
+            "(unresponsive macOS USB handle or stale virtual port; "
+            "reconnect the adapter or restart the USB bridge)"
         )
     if exc_box:
         raise exc_box[0]
     return result_box[0]
 
 
-def ctrl_transfer_bounded(
-    usb_dev: Any,
+def ctrl_transfer_bounded(  # noqa: PLR0913, PLR0917
+    usb_dev: UsbCtrlTransferLike,
     bm_request_type: int,
     b_request: int,
     w_value: int,
     w_index: int,
-    data_or_wlength: Any,
+    data_or_wlength: Any,  # noqa: ANN401
     *,
     timeout_ms: int = 500,
     hard_timeout_s: float | None = None,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Invoke ``ctrl_transfer`` with an OS-independent watchdog on macOS."""
     eff_timeout_ms = int(timeout_ms)
     if hard_timeout_s is None and sys.platform != "darwin":
@@ -225,7 +260,7 @@ def ctrl_transfer_bounded(
 
 
 def read_usb_product_safe(
-    dev: Any,
+    dev: Any,  # noqa: ANN401
     *,
     timeout_ms: int = 200,
     hard_timeout_s: float | None = None,
@@ -240,18 +275,20 @@ def read_usb_product_safe(
             return str(getattr(dev, "product", "") or "").strip()
         finally:
             if prev_timeout is not None:
-                try:
+                with contextlib.suppress(Exception):
                     dev.default_timeout = prev_timeout
-                except Exception:
-                    pass
 
     if hard_timeout_s is None and sys.platform != "darwin":
         try:
             return _read(), False
-        except Exception:
+        except Exception:  # noqa: BLE001
             return "", False
 
-    eff_hard = float(hard_timeout_s) if hard_timeout_s is not None else max(0.6, (timeout_ms / 1000.0) + 0.4)
+    eff_hard = (
+        float(hard_timeout_s)
+        if hard_timeout_s is not None
+        else max(0.6, (timeout_ms / 1000.0) + 0.4)
+    )
     try:
         return (
             str(
@@ -266,7 +303,7 @@ def read_usb_product_safe(
     except UsbControlTransferHungError as exc:
         logger.warning("%s", exc)
         return "", True
-    except Exception:
+    except Exception:  # noqa: BLE001
         return "", False
 
 
@@ -277,7 +314,7 @@ def find_gs_usb_devices(
 ) -> list[Any]:
     """Discover connected ``gs_usb`` / ``candleLight`` USB devices ordered by ``(bus, address)``."""
     ensure_pyusb_libusb_backend()
-    import usb.core
+    import usb.core  # noqa: PLC0415
 
     found: list[Any] = []
     seen_bus_addr: set[tuple[int, int]] = set()
@@ -302,93 +339,102 @@ def find_gs_usb_devices(
     return found
 
 
+def _parse_channel_spec(
+    channel: str | int,
+    *,
+    bus: int | None,
+    address: int | None,
+) -> tuple[int | None, int | None, int | None, str | None]:
+    if bus is not None or address is not None:
+        return bus, address, None, None
+    if isinstance(channel, int):
+        if channel < 0:
+            raise GsUsbError(f"invalid negative gs_usb channel {channel!r}")
+        return None, None, channel, None
+    cleaned = str(channel).strip()
+    if not cleaned:
+        return None, None, 0, None
+    if ":" in cleaned:
+        left, right = cleaned.split(":", 1)
+        try:
+            return int(left.strip(), 0), int(right.strip(), 0), None, None
+        except ValueError as exc:
+            raise GsUsbError(f"invalid gs_usb bus:address channel {channel!r}") from exc
+    try:
+        idx = int(cleaned, 0)
+    except ValueError:
+        return None, None, None, cleaned
+    if idx < 0:
+        raise GsUsbError(f"invalid negative gs_usb channel {channel!r}")
+    return None, None, idx, None
+
+
+def _filter_by_serial(devs: Sequence[Any], serial_query: str, channel: str | int) -> list[Any]:
+    matched: list[Any] = []
+    for dev in devs:
+        try:
+            sn = getattr(dev, "serial_number", None)
+        except Exception:  # noqa: BLE001
+            sn = None
+        if sn is not None and str(sn).strip() == serial_query:
+            matched.append(dev)
+    if not matched:
+        raise GsUsbError(f"invalid gs_usb channel or unknown USB serial {channel!r}")
+    return matched
+
+
 def candidate_gs_usb_devices(
     channel: str | int = "0",
     *,
     bus: int | None = None,
     address: int | None = None,
-    find_fn: Callable[..., list[Any]] | None = None,
+    find_fn: Callable[..., Sequence[Any]] | None = None,
 ) -> tuple[list[Any], int]:
-    """Resolve ``channel`` (index, ``bus:address``, or serial) into ``(devices, target_live_index)``."""
-    eff_bus = bus
-    eff_addr = address
-    idx: int | None = None
-    serial_query: str | None = None
-    if eff_bus is None and eff_addr is None:
-        if isinstance(channel, int):
-            if channel < 0:
-                raise GsUsbError(f"invalid negative gs_usb channel {channel!r}")
-            idx = channel
-        else:
-            cleaned = str(channel).strip()
-            if not cleaned:
-                idx = 0
-            elif ":" in cleaned:
-                left, right = cleaned.split(":", 1)
-                try:
-                    eff_bus = int(left.strip(), 0)
-                    eff_addr = int(right.strip(), 0)
-                except ValueError as exc:
-                    raise GsUsbError(f"invalid gs_usb bus:address channel {channel!r}") from exc
-            else:
-                try:
-                    idx = int(cleaned, 0)
-                    if idx < 0:
-                        raise GsUsbError(f"invalid negative gs_usb channel {channel!r}")
-                except ValueError:
-                    serial_query = cleaned
-
+    """Resolve ``channel`` (index, ``bus:address``, or serial) into ``(devices, target_idx)``."""
+    eff_bus, eff_addr, idx, serial_query = _parse_channel_spec(channel, bus=bus, address=address)
     finder = find_fn or find_gs_usb_devices
-    devs = finder(bus=eff_bus, address=eff_addr)
+    devs = list(finder(bus=eff_bus, address=eff_addr))
     if serial_query is not None:
-        matched: list[Any] = []
-        for dev in devs:
-            try:
-                sn = getattr(dev, "serial_number", None)
-            except Exception:
-                sn = None
-            if sn is not None and str(sn).strip() == serial_query:
-                matched.append(dev)
-        if not matched:
-            raise GsUsbError(f"invalid gs_usb channel or unknown USB serial {channel!r}")
-        return matched, 0
+        return _filter_by_serial(devs, serial_query, channel), 0
     if eff_bus is not None or eff_addr is not None:
         return devs, 0
     return devs, max(0, int(idx or 0))
 
 
-def claim_usb_interface(dev: Any) -> Callable[[], None]:
-    """Claim USB interface 0 on ``dev`` and return an idempotent release callback."""
-    import usb.util
-
-    detached = False
+def _detach_kernel_driver_best_effort(dev: Any) -> bool:  # noqa: ANN401
     try:
         if dev.is_kernel_driver_active(0):
             dev.detach_kernel_driver(0)
-            detached = True
-    except (NotImplementedError, Exception):
-        pass
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _ensure_active_configuration(dev: Any) -> None:  # noqa: ANN401
     try:
-        try:
-            active_cfg = dev.get_active_configuration()
-        except Exception:
-            active_cfg = None
-        if active_cfg is None:
-            try:
-                dev.set_configuration()
-            except Exception:
-                pass
+        active_cfg = dev.get_active_configuration()
+    except Exception:  # noqa: BLE001
+        active_cfg = None
+    if active_cfg is None:
+        with contextlib.suppress(Exception):
+            dev.set_configuration()
+
+
+def claim_usb_interface(dev: Any) -> Callable[[], None]:  # noqa: ANN401
+    """Claim USB interface 0 on ``dev`` and return an idempotent release callback."""
+    import usb.util  # noqa: PLC0415
+
+    detached = _detach_kernel_driver_best_effort(dev)
+    try:
+        _ensure_active_configuration(dev)
         usb.util.claim_interface(dev, 0)
     except Exception:
         if detached:
-            try:
+            with contextlib.suppress(Exception):
                 dev.attach_kernel_driver(0)
-            except Exception:
-                pass
-        try:
+        with contextlib.suppress(Exception):
             usb.util.dispose_resources(dev)
-        except Exception:
-            pass
         raise
 
     released = False
@@ -398,24 +444,18 @@ def claim_usb_interface(dev: Any) -> Callable[[], None]:
         if released:
             return
         released = True
-        try:
+        with contextlib.suppress(Exception):
             usb.util.release_interface(dev, 0)
-        except Exception:
-            pass
         if detached:
-            try:
+            with contextlib.suppress(Exception):
                 dev.attach_kernel_driver(0)
-            except Exception:
-                pass
-        try:
+        with contextlib.suppress(Exception):
             usb.util.dispose_resources(dev)
-        except Exception:
-            pass
 
     return _release
 
 
-def compute_gs_usb_bittiming(
+def compute_gs_usb_bittiming(  # noqa: PLR0913
     fclk_can: int,
     bitrate: int,
     *,
@@ -439,18 +479,14 @@ def compute_gs_usb_bittiming(
     for tq in range(1 + tseg1_max + tseg2_max, 1 + tseg1_min + tseg2_min - 1, -1):
         denom = bitrate * tq
         brp_raw = round(fclk_can / denom)
-        if step > 1:
-            brp = eff_brp_min + round((brp_raw - eff_brp_min) / step) * step
-        else:
-            brp = brp_raw
+        brp = eff_brp_min + round((brp_raw - eff_brp_min) / step) * step if step > 1 else brp_raw
         if brp < eff_brp_min or brp > brp_max or ((brp - eff_brp_min) % step) != 0:
             continue
         actual_bitrate = fclk_can / (brp * tq)
         rate_err = abs(actual_bitrate - bitrate) / bitrate
-        if rate_err > 0.005:
+        if rate_err > _MAX_BITRATE_REL_ERROR:
             continue
-        tseg1 = round(tq * target_sample_point) - 1
-        tseg1 = max(tseg1_min, min(tseg1_max, tseg1))
+        tseg1 = max(tseg1_min, min(tseg1_max, round(tq * target_sample_point) - 1))
         tseg2 = tq - 1 - tseg1
         if tseg2 < tseg2_min or tseg2 > tseg2_max:
             tseg2 = max(tseg2_min, min(tseg2_max, tseg2))
@@ -459,7 +495,7 @@ def compute_gs_usb_bittiming(
                 continue
         sp = (1 + tseg1) / tq
         sp_err = abs(sp - target_sample_point)
-        prop_seg = 1 if tseg1 >= 2 else 0
+        prop_seg = 1 if tseg1 >= _MIN_PROP_SEG_TSEG1 else 0
         phase_seg1 = tseg1 - prop_seg
         sjw = max(1, min(eff_sjw_max, phase_seg1, tseg2))
         cand = (rate_err, sp_err, prop_seg, phase_seg1, tseg2, sjw, brp)
