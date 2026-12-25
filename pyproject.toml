@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nulz-gsusb"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native pyusb driver and hardware ISO-TP transport for gs_usb / candleLight USB-CAN adapters"
 readme = "README.md"
 license = "MIT"

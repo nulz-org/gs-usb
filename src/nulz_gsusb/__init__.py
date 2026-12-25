@@ -84,7 +84,7 @@ from nulz_gsusb.usb_utils import (
     read_usb_product_safe,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "CAN_EFF_FLAG",
