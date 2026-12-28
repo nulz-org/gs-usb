@@ -47,6 +47,7 @@ dev = [
 Homepage = "https://github.com/nulz-org/gs-usb"
 Repository = "https://github.com/nulz-org/gs-usb"
 Issues = "https://github.com/nulz-org/gs-usb/issues"
+Changelog = "https://github.com/nulz-org/gs-usb/blob/master/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
