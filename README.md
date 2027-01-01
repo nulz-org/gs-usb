@@ -43,3 +43,7 @@ if transport is not None:
     with transport:
         resp = transport.request(b"\x10\xc0", timeout_s=1.0)
 ```
+
+## Support
+
+`nulz-gsusb` is developed and maintained independently. If it helps your project, you can support ongoing development at [nulz.org/support](https://nulz.org/support/?from=gs-usb).
